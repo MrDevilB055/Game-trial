@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Endless Exoplanet Drive — Prototype</title>
+  <style>
+    html,body{height:100%;margin:0;overflow:hidden;background:#000}
+    #ui {
+      position: absolute; left: 12px; top: 12px; color: #fff; font-family: system-ui, sans-serif;
+      background: rgba(0,0,0,0.25); padding:8px; border-radius:6px;
+    }
+    .btn { margin:3px; padding:6px 10px; background:#222; color:#fff; border-radius:4px; cursor:pointer; display:inline-block; }
+    .sel { background:#0b74ff }
+    #footer { position: absolute; left:12px; bottom:12px; font-size:12px; color:#ddd }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div>
+      Planet:
+      <span class="btn sel" id="p-ares">Ares-7</span>
+      <span class="btn" id="p-niv">Nivora</span>
+      <span class="btn" id="p-verd">Verdantia</span>
+      <span class="btn" id="p-vulk">Vulkron</span>
+      <span class="btn" id="p-luna">Lunara</span>
+    </div>
+    <div style="margin-top:6px">
+      Vehicle:
+      <span class="btn sel" id="v-car">Car</span>
+      <span class="btn" id="v-bike">Bike</span>
+    </div>
+    <div style="margin-top:6px">
+      Camera:
+      <span class="btn sel" id="cam-follow">Follow</span>
+      <span class="btn" id="cam-cockpit">Cockpit</span>
+      <span class="btn" id="cam-cine">Cinematic</span>
+    </div>
+    <div style="margin-top:6px;font-size:13px">
+      Controls: WASD / Arrow keys — Space: Boost/Jump — C: Toggle Camera
+    </div>
+  </div>
+  <div id="footer">Prototype — physics simplified • textures placeholders</div>
+
+  <script src="https://unpkg.com/three@0.158.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/simplex-noise@2.4.0/simplex-noise.js"></script>
+
+  <script>
+  // ============ CONFIG & STATE ============
+  const state = {
+    planet: 'ares',
+    vehicle: 'car',
+    cameraMode: 'follow',
+    speed: 0,
+    distance: 0,
+    worldOffset: 0,
+  };
+
+  // Planet presets that affect physics and visuals
+  const PLANETS = {
+    ares: { gravity: 9.0, friction: 0.9, sky: 0xff6a00, dustColor: 0xCC8A3D },
+    niv: { gravity: 9.8, friction: 0.5, sky: 0x99d6ff, dustColor: 0xBFE4FF },
+    verd: { gravity: 9.7, friction: 1.05, sky: 0x9b59b6, dustColor: 0x6BFFB0 },
+    vulk: { gravity: 10.5, friction: 0.95, sky: 0xff2200, dustColor: 0xFF6B3A },
+    luna: { gravity: 3.2, friction: 0.6, sky: 0x10102b, dustColor: 0xBBBBBB }
+  };
+
+  // ============ THREE.JS SETUP ============
+  const scene = new THREE.Scene();
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  document.body.appendChild(renderer.domElement);
+
+  // Camera rig
+  const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 1000);
+  const camPivot = new THREE.Object3D();
+  scene.add(camPivot);
+  camPivot.add(camera);
+  camera.position.set(0, 2.2, -6);
+
+  // Lighting
+  const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+  sun.position.set(30, 50, 20);
+  scene.add(sun);
+  scene.add(new THREE.AmbientLight(0x404040, 0.6));
+
+  // Simple sky via background color that changes per planet
+  function applyPlanetVisuals(key) {
+    const p = PLANETS[key];
+    renderer.setClearColor(p.sky, 1);
+    sun.color.setHex(p.sky);
+  }
+
+  applyPlanetVisuals('ares');
+
+  // ============ TERRAIN (endless chunk streaming) ============
+  const chunkSize = 80;
+  const visibleChunks = 7; // how many chunks ahead/back to keep
+  const terrainGroup = new THREE.Group();
+  scene.add(terrainGroup);
+
+  // Simple perlin-like noise using simplex-noise
+  const simplex = new SimplexNoise();
+
+  function generateHeight(x, z) {
+    // combination of octaves
+    let h = 0;
+    h += 0.0 + simplex.noise2D(x*0.002, z*0.002) * 6; // big shapes
+    h += simplex.noise2D(x*0.01, z*0.01) * 2; // medium
+    h += simplex.noise2D(x*0.05, z*0.05) * 0.5; // small
+    return h;
+  }
+
+  const chunkCache = new Map();
+
+  function makeChunk(ix) {
+    if (chunkCache.has(ix)) return chunkCache.get(ix);
+    const geom = new THREE.PlaneGeometry(chunkSize, chunkSize, 64, 64);
+    geom.rotateX(-Math.PI/2);
+
+    const baseX = ix * chunkSize;
+    const pos = geom.attributes.position;
+    for (let i=0; i<pos.count; i++) {
+      const vx = pos.getX(i) + baseX;
+      const vz = pos.getZ(i);
+      const h = generateHeight(vx, vz);
+      pos.setY(i, h);
+    }
+    pos.needsUpdate = true;
+    geom.computeVertexNormals();
+
+    // simple material with placeholder texture like GTA-style roughness
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x7f7f7f,
+      metalness: 0.0,
+      roughness: 1.0,
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.x = baseX;
+    mesh.receiveShadow = true;
+    chunkCache.set(ix, mesh);
+    return mesh;
+  }
+
+  function updateTerrain(playerX) {
+    const centerChunk = Math.floor(playerX / chunkSize);
+    const needed = new Set();
+    for (let i = centerChunk - 2; i <= centerChunk + visibleChunks; i++) {
+      needed.add(i);
+      if (!terrainGroup.children.find(c=>c.userData.ix === i)) {
+        const ch = makeChunk(i);
+        ch.userData.ix = i;
+        terrainGroup.add(ch);
+      }
+    }
+    // remove unneeded
+    terrainGroup.children.slice().forEach(ch => {
+      if (!needed.has(ch.userData.ix)) {
+        terrainGroup.remove(ch);
+      }
+    });
+  }
+
+  // ============ VEHICLE (placeholder rigs) ============
+  const vehicleGroup = new THREE.Object3D();
+  scene.add(vehicleGroup);
+
+  function makeCar() {
+    const g = new THREE.Group();
+
+    // body
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.8,0.45,3.6), new THREE.MeshStandardMaterial({ color: 0x2233aa, metalness:0.4, roughness:0.4 }));
+    body.position.y = 0.7;
+    g.add(body);
+
+    // wheels (placeholder)
+    const wheelGeo = new THREE.CylinderGeometry(0.4,0.4,0.4,16);
+    wheelGeo.rotateX(Math.PI/2);
+    for (let dx of [-0.9,0.9]) {
+      for (let dz of [-1.3,1.3]) {
+        const w = new THREE.Mesh(wheelGeo, new THREE.MeshStandardMaterial({ color:0x111111 }));
+        w.position.set(dx, 0.35, dz);
+        g.add(w);
+      }
+    }
+
+    // small spoiler
+    const spoiler = new THREE.Mesh(new THREE.BoxGeometry(1.0,0.08,0.2), new THREE.MeshStandardMaterial({ color:0x111111 }));
+    spoiler.position.set(0,0.95,1.7);
+    g.add(spoiler);
+
+    return g;
+  }
+
+  function makeBike() {
+    const g = new THREE.Group();
+    // frame
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.2,0.2,2.0), new THREE.MeshStandardMaterial({ color: 0xaa3322, metalness:0.2, roughness:0.4 }));
+    frame.position.y = 0.9;
+    g.add(frame);
+    // front
+    const front = new THREE.Mesh(new THREE.BoxGeometry(0.6,0.8,0.6), new THREE.MeshStandardMaterial({ color:0x222222 }));
+    front.position.set(0.9, 0.9, -0.6);
+    g.add(front);
+    // wheels
+    const wheelGeo = new THREE.TorusGeometry(0.38, 0.08, 8, 24);
+    for (let z of [-0.95,0.95]) {
+      const w = new THREE.Mesh(wheelGeo, new THREE.MeshStandardMaterial({ color: 0x111111 }));
+      w.rotation.x = Math.PI/2;
+      w.position.set(0, 0.4, z);
+      g.add(w);
+    }
+    return g;
+  }
+
+  let vehicleMesh = makeCar();
+  vehicleGroup.add(vehicleMesh);
+  vehicleGroup.position.set(0,0,0);
+
+  // vehicle state
+  const vehicle = {
+    position: new THREE.Vector3(0, 2.0, 0),
+    velocity: new THREE.Vector3(0,0,0),
+    forward: new THREE.Vector3(0,0,1),
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    wheelSpin: 0
+  };
+
+  // ============ PARTICLES (very simple) ============
+  const particleGeo = new THREE.BufferGeometry();
+  const particleCount = 200;
+  const posArr = new Float32Array(particleCount*3);
+  for (let i=0;i<particleCount;i++){ posArr[i*3+0]=1000; posArr[i*3+1]=1000; posArr[i*3+2]=1000; }
+  particleGeo.setAttribute('position', new THREE.BufferAttribute(posArr,3));
+  const particleMat = new THREE.PointsMaterial({ size:0.12, depthWrite:false, transparent:true, opacity:0.9, map:null });
+  const particles = new THREE.Points(particleGeo, particleMat);
+  scene.add(particles);
+
+  function spawnDust(position, color, intensity=1.0) {
+    const attr = particles.geometry.attributes.position.array;
+    for (let i=0;i<particleCount;i++) {
+      const idx = i*3;
+      attr[idx+0] = position.x + (Math.random()-0.5)*2.5*intensity;
+      attr[idx+1] = position.y + Math.random()*1.2;
+      attr[idx+2] = position.z + (Math.random()-0.5)*2.5*intensity;
+    }
+    particles.geometry.attributes.position.needsUpdate = true;
+    particleMat.color = new THREE.Color(color);
+    particleMat.opacity = 0.35;
+  }
+
+  // ============ INPUTS ============
+  const keys = {};
+  window.addEventListener('keydown', e => keys[e.code] = true);
+  window.addEventListener('keyup', e => keys[e.code] = false);
+
+  // UI buttons
+  function setButtonSelected(idset, key) {
+    document.querySelectorAll('#ui .btn').forEach(b=>b.classList.remove('sel'));
+    // highlight the three selectors specifically
+    document.querySelectorAll('#ui > div:nth-child(1) .btn, #ui > div:nth-child(2) .btn, #ui > div:nth-child(3) .btn').forEach(b=>{
+      if (b.id === idset) b.classList.add('sel');
+    });
+  }
+  function setPlanet(p) {
+    state.planet = p;
+    applyPlanetVisuals(p);
+  }
+
+  // hook UI elements
+  document.getElementById('p-ares').onclick = () => setPlanet('ares');
+  document.getElementById('p-niv').onclick = () => setPlanet('niv');
+  document.getElementById('p-verd').onclick = () => setPlanet('verd');
+  document.getElementById('p-vulk').onclick = () => setPlanet('vulk');
+  document.getElementById('p-luna').onclick = () => setPlanet('luna');
+
+  document.getElementById('v-car').onclick = () => { state.vehicle='car'; vehicleGroup.remove(vehicleMesh); vehicleMesh = makeCar(); vehicleGroup.add(vehicleMesh); }
+  document.getElementById('v-bike').onclick = () => { state.vehicle='bike'; vehicleGroup.remove(vehicleMesh); vehicleMesh = makeBike(); vehicleGroup.add(vehicleMesh); }
+
+  document.getElementById('cam-follow').onclick = () => { state.cameraMode='follow'; }
+  document.getElementById('cam-cockpit').onclick = () => { state.cameraMode='cockpit'; }
+  document.getElementById('cam-cine').onclick = () => { state.cameraMode='cinematic'; }
+
+  // toggle camera by key 'KeyC'
+  window.addEventListener('keypress', (e)=>{ if (e.code === 'KeyC') {
+    if (state.cameraMode==='follow') state.cameraMode='cockpit'; else if (state.cameraMode==='cockpit') state.cameraMode='cinematic'; else state.cameraMode='follow';
+  } });
+
+  // ============ PHYSICS + UPDATE LOOP ============
+  let last = performance.now();
+  function animate(t) {
+    const dt = Math.min(0.05, (t - last) / 1000);
+    last = t;
+
+    // Input-based control
+    const accel = (keys['KeyW']||keys['ArrowUp']) ? 1 : (keys['KeyS']||keys['ArrowDown']) ? -1 : 0;
+    const steer = (keys['KeyA']||keys['ArrowLeft']) ? 1 : (keys['KeyD']||keys['ArrowRight']) ? -1 : 0;
+    const boosting = keys['Space'];
+
+    // Planet physics
+    const p = PLANETS[state.planet];
+    const tra = p.friction;
+    const gravity = p.gravity;
+
+    // simple forward velocity model on local forward vector
+    const forward = new THREE.Vector3(Math.sin(vehicle.yaw), 0, Math.cos(vehicle.yaw));
+    // speed scalar update
+    const maxSpeed = (state.vehicle==='car') ? 45 : 60; // m/s rough
+    const accelPower = (state.vehicle==='car') ? 16 : 18;
+    const brakePower = 25;
+
+    // accelerate/brake
+    if (accel > 0) vehicle.velocity.addScaledVector(forward, accelPower * accel * dt);
+    else if (accel < 0) vehicle.velocity.addScaledVector(forward, -brakePower * -accel * dt);
+    else {
+      // natural friction slows you down
+      vehicle.velocity.multiplyScalar(Math.max(0, 1 - dt*0.6*tra));
+    }
+
+    // boost
+    if (boosting) {
+      vehicle.velocity.addScaledVector(forward, 30 * dt);
+      spawnDust(vehicle.position.clone().add(new THREE.Vector3(0,-0.6,0)), p.dustColor, 1.1);
+    }
+
+    // speed clamp
+    if (vehicle.velocity.length() > maxSpeed) vehicle.velocity.setLength(maxSpeed);
+
+    // steering affects yaw and lateral velocity
+    const speedScalar = vehicle.velocity.length();
+    const steerEffect = steer * (0.9 - Math.min(0.8, speedScalar/120));
+    vehicle.yaw += steerEffect * dt * 2.0;
+
+    // apply movement
+    const move = vehicle.velocity.clone().multiplyScalar(dt);
+    vehicle.position.add(move);
+
+    // fake suspension: vertical bob based on speed/noise
+    const bob = Math.sin(performance.now()*0.002) * 0.02 * (speedScalar/20);
+    vehicle.position.y = 1.2 + bob - Math.min(0.65, (generateHeight(vehicle.position.x, vehicle.position.z)) * 0.02);
+
+    // update world offset & distance
+    state.distance += move.length();
+    state.worldOffset = vehicle.position.x;
+
+    // update vehicleGroup transform
+    vehicleGroup.position.copy(vehicle.position);
+    vehicleGroup.rotation.y = vehicle.yaw;
+
+    // update camera
+    updateCamera(dt);
+
+    // update terrain streaming
+    updateTerrain(vehicle.position.x);
+
+    // spawn dust / snow per planet
+    if (state.planet === 'ares' && speedScalar > 3) spawnDust(vehicle.position.clone().add(new THREE.Vector3(0,-0.6,0)), PLANETS.ares.dustColor, 0.8);
+    if (state.planet === 'niv' && speedScalar > 1) spawnDust(vehicle.position.clone().add(new THREE.Vector3(0,-0.6,0)), PLANETS.niv.dustColor, 0.5);
+    if (state.planet === 'verd' && speedScalar > 2) spawnDust(vehicle.position.clone().add(new THREE.Vector3(0,-0.6,0)), PLANETS.verd.dustColor, 0.6);
+    if (state.planet === 'vulk' && speedScalar > 2) spawnDust(vehicle.position.clone().add(new THREE.Vector3(0,-0.6,0)), PLANETS.vulk.dustColor, 0.9);
+    if (state.planet === 'luna' && speedScalar > 1) spawnDust(vehicle.position.clone().add(new THREE.Vector3(0,-0.6,0)), PLANETS.luna.dustColor, 0.4);
+
+    // tiny rotation for wheels (toy)
+    vehicle.wheelSpin += dt * speedScalar * 10;
+
+    // animate particles fade
+    if (particleMat.opacity > 0.1) particleMat.opacity *= 0.98;
+
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+  }
+
+  function updateCamera(dt) {
+    // camera follows behind vehicle differently per mode
+    if (state.cameraMode === 'follow') {
+      // desired pivot position behind vehicle
+      const bob = Math.sin(performance.now()*0.002)*0.02;
+      const back = new THREE.Vector3(Math.sin(vehicle.yaw), 0, Math.cos(vehicle.yaw)).multiplyScalar(-6);
+      const targetPos = vehicle.position.clone().add(new THREE.Vector3(0, 1.8, 0)).add(back);
+      camPivot.position.lerp(targetPos, 1 - Math.pow(0.001, dt));
+      // look at vehicle
+      camera.lookAt(vehicle.position.clone().add(new THREE.Vector3(0,0.8,0)));
+    } else if (state.cameraMode === 'cockpit') {
+      // place camera near cockpit; for placeholder we set near front
+      const offset = new THREE.Vector3(0, 1.1, -0.6);
+      offset.applyAxisAngle(new THREE.Vector3(0,1,0), vehicle.yaw);
+      const targetPos = vehicle.position.clone().add(offset);
+      camPivot.position.lerp(targetPos, 1 - Math.pow(0.001, dt));
+      camera.lookAt(vehicle.position.clone().add(new THREE.Vector3(0,0.9,1.2)));
+    } else {
+      // cinematic: orbit slowly and slightly above
+      const orbitRadius = 12;
+      const t = performance.now()*0.0001;
+      const offset = new THREE.Vector3(Math.sin(t)*orbitRadius, 6, Math.cos(t)*orbitRadius);
+      const targetPos = vehicle.position.clone().add(offset);
+      camPivot.position.lerp(targetPos, 1 - Math.pow(0.001, dt));
+      camera.lookAt(vehicle.position.clone().add(new THREE.Vector3(0,0.9,0)));
+    }
+  }
+
+  requestAnimationFrame(animate);
+
+  // responsive
+  window.addEventListener('resize', ()=>{ camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+  </script>
+</body>
+</html>
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Endless Exoplanet Drive — Prototype</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body,#app { height:100%; margin:0; background:#000; font-family:system-ui, sans-serif; }
+    #ui {
+      position: absolute; left:10px; top:10px; z-index:20;
+      background: rgba(0,0,0,0.35); padding:10px; border-radius:8px; color:#fff;
+    }
+    .btn { margin:3px; padding:6px 10px; background:#222; color:#fff; border-radius:6px; cursor:pointer; display:inline-block; user-select:none; }
+    .btn.sel { background:#0b74ff }
+    #footer { position: absolute; left:12px; bottom:12px; color:#ddd; font-size:12px; z-index:20; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+
+  <div id="ui">
+    <div>Planet:
+      <span class="btn sel" data-planet="ares">Ares-7</span>
+      <span class="btn" data-planet="niv">Nivora</span>
+      <span class="btn" data-planet="verd">Verdantia</span>
+      <span class="btn" data-planet="vulk">Vulkron</span>
+      <span class="btn" data-planet="luna">Lunara</span>
+    </div>
+    <div style="margin-top:6px">Vehicle:
+      <span class="btn sel" data-vehicle="car">Car</span>
+      <span class="btn" data-vehicle="bike">Bike</span>
+    </div>
+    <div style="margin-top:6px">Camera:
+      <span class="btn sel" data-camera="follow">Follow</span>
+      <span class="btn" data-camera="cockpit">Cockpit</span>
+      <span class="btn" data-camera="cinematic">Cinematic</span>
+    </div>
+    <div style="margin-top:8px; font-size:12px">Controls: WASD / Arrow keys — Space: Boost — C: Toggle Camera</div>
+  </div>
+
+  <div id="footer">Prototype skeleton — replace placeholder assets with glTF PBR models</div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
+
